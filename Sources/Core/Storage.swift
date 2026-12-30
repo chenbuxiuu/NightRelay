@@ -31,7 +31,12 @@ struct Paths {
     private func executable(_ paths: [String]) -> URL? {
         paths.first { FileManager.default.isExecutableFile(atPath: $0) }.map { URL(fileURLWithPath: $0) }
     }
-    func data(_ host: Host) -> URL { home.appendingPathComponent(host.dataFolder, isDirectory: true) }
+    enum BuiltinFolder: String {
+        case codex = ".codex"
+        case desktop = ".gemini/antigravity"
+        case cli = ".gemini/antigravity-cli"
+    }
+    func data(_ folder: BuiltinFolder) -> URL { home.appendingPathComponent(folder.rawValue, isDirectory: true) }
     func prepare() throws {
         try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: support.path)
@@ -40,8 +45,10 @@ struct Paths {
 
 struct Store {
     var paths: Paths
-    func read() throws -> Ledger {
-        guard FileManager.default.fileExists(atPath: paths.ledger.path) else { return Ledger() }
+    func read(providers: ProviderRegistry = .builtIn) throws -> Ledger {
+        guard FileManager.default.fileExists(atPath: paths.ledger.path) else {
+            return Ledger(settings: Preferences(automatic: Set(providers.resumes.map(\.id))))
+        }
         let contents = try Data(contentsOf: paths.ledger)
         return try JSONDecoder().decode(Ledger.self, from: contents)
     }

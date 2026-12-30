@@ -63,32 +63,40 @@ struct SettingsPanel: View {
             }
         }.font(.caption).fixedSize(horizontal:false,vertical:true)
     }
-    var body: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            PanelTitle(title: opening ? ui("action.start") : ui("settings.title"),
-                       hint: ui("settings.hint"))
-            languageSection
-            Divider()
-            Text(ui("settings.automatic")).font(.headline)
-            ForEach(Host.allCases) { host in
-                HStack {
-                    Toggle(isOn: Binding(get: { settings.automatic.contains(host) }, set: { yes in
-                        if yes { settings.automatic.insert(host) } else { settings.automatic.remove(host) }
-                    })) { Text(host == .desktop ? ui("settings.desktop") : host.label) }
-                    Spacer()
-                    if host == .desktop && !model.inventory.bridgeOnline {
-                        Button(ui("bridge.connect")) { bridge = true }.buttonStyle(.link)
-                    } else {
-                        Text(host.service == .codex ? (model.inventory.codexInstalled ? ui("settings.found") : ui("settings.missing")) :
-                                (model.inventory.agyInstalled ? ui("settings.found") : ui("settings.missing"))).font(.caption).foregroundStyle(.secondary)
-                    }
+    private var hosts: Set<Host> { Set(model.providers.resumes.map(\.id)) }
+    private var sourceRows: some View {
+        ForEach(model.providers.resumes, id: \.id) { provider in
+            let host = provider.id
+            let blocker = model.inventory.blockers[host]
+            HStack {
+                Toggle(isOn: Binding(get: { settings.automatic.contains(host) }, set: { yes in
+                    if yes { settings.automatic.insert(host) } else { settings.automatic.remove(host) }
+                })) { Text(host == .desktop ? ui("settings.desktop") : provider.name).lineLimit(1) }
+                Spacer()
+                if host == .desktop && !model.bridgeOnline {
+                    Button(ui("bridge.connect")) { bridge = true }.buttonStyle(.link)
+                } else if let blocker {
+                    Text(ui("settings.missing")).font(.caption).foregroundStyle(.secondary).help(ui.render(blocker))
+                } else {
+                    Text(ui("settings.found")).font(.caption).foregroundStyle(.secondary)
                 }
             }
-            if settings.automatic.contains(.desktop) && !model.inventory.bridgeOnline {
-                Text(ui("settings.desktopHint"))
-                    .font(.caption).foregroundStyle(.orange)
-            }
-            Divider()
+        }
+    }
+    @ViewBuilder private var monitoringSettings: some View {
+        Divider()
+        Text(ui("settings.automatic")).font(.headline)
+        if hosts.count > 3 {
+            ScrollView {
+                VStack(spacing: 13) { sourceRows }
+            }.frame(height: 110)
+        } else { sourceRows }
+        if hosts.contains(.desktop) && settings.automatic.contains(.desktop) && !model.bridgeOnline {
+            Text(ui("settings.desktopHint"))
+                .font(.caption).foregroundStyle(.orange)
+        }
+        Divider()
+        if hosts.contains(.codex) {
             VStack(alignment: .leading, spacing: 6) {
                 Picker(ui("settings.route"), selection: Binding(get: { settings.usesDesktop }, set: { settings.codexInApp = $0 })) {
                     Text(ui("settings.inApp")).tag(true)
@@ -99,15 +107,25 @@ struct SettingsPanel: View {
                      : ui("settings.managedHint"))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            Hours(ui:ui, selected: $settings.hours)
-            HStack {
-                Text(ui("settings.limit"))
-                Spacer()
-                Stepper(ui("settings.times", ["count":String(settings.dailyLimit)]), value: $settings.dailyLimit, in: 1...8).fixedSize()
+        }
+        Hours(ui:ui, selected: $settings.hours)
+        HStack {
+            Text(ui("settings.limit"))
+            Spacer()
+            Stepper(ui("settings.times", ["count":String(settings.dailyLimit)]), value: $settings.dailyLimit, in: 1...8).fixedSize()
+        }
+        Toggle(ui("settings.preventSleep"), isOn: $settings.stayAwake)
+        Text(ui("settings.notice"))
+            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            if !hosts.isEmpty {
+                PanelTitle(title: opening ? ui("action.start") : ui("settings.title"),
+                           hint: ui("settings.hint"))
             }
-            Toggle(ui("settings.preventSleep"), isOn: $settings.stayAwake)
-            Text(ui("settings.notice"))
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            languageSection
+            if !hosts.isEmpty { monitoringSettings }
             HStack {
                 Spacer()
                 Button(ui("common.cancel")) { dismiss() }.keyboardShortcut(.cancelAction)
@@ -115,12 +133,12 @@ struct SettingsPanel: View {
                     if opening { model.begin(settings) } else { model.save(settings) }
                     dismiss()
                 }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
-                    .disabled(opening && settings.automatic.isEmpty)
+                    .disabled(opening && settings.automatic.isDisjoint(with: hosts))
             }
         }.padding(24).frame(width: 520)
             .onAppear {
                 model.reloadLanguages()
-                if opening && settings.automatic.isEmpty { settings.automatic = Set(Host.allCases) }
+                if opening && settings.automatic.isDisjoint(with: hosts) { settings.automatic = hosts }
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                 model.reloadLanguages()
@@ -143,7 +161,7 @@ struct ChoosePanel: View {
             } else {
                 PanelTitle(title: ui("action.choose"), hint: ui("choose.hint"))
                 TextField(ui("choose.search"), text: $query).textFieldStyle(.roundedBorder)
-                let items = model.inventory.sessions.filter { query.isEmpty || $0.matches(query) }
+                let items = model.inventory.sessions.filter { query.isEmpty || $0.matches(query, providers: model.providers) }
                 if items.isEmpty {
                     EmptyRows(icon: "magnifyingglass", title: ui("empty.noMatch"), hint: ui("choose.checkLocal")).frame(height: 285)
                 } else {
@@ -154,10 +172,10 @@ struct ChoosePanel: View {
                                     model.ledger.watches[s.id] == nil && model.ledger.receipts[s.event] == nil
                                 Button { self.selected = s } label: {
                                     HStack(spacing: 10) {
-                                        ServiceIcon(service: s.host.service, size: 26)
+                                        ServiceIcon(host: s.host, providers: model.providers, size: 26)
                                         VStack(alignment: .leading, spacing: 4) {
                                             Text(s.safeTitle(ui)).fontWeight(.medium).lineLimit(1)
-                                            Text(s.host.label + " · " + s.shortID + " · " + ui.time(s.time))
+                                            Text(model.providers.displayName(for: s.host) + " · " + s.shortID + " · " + ui.time(s.time))
                                                 .font(.caption).foregroundStyle(.secondary)
                                         }
                                         Spacer()
@@ -190,15 +208,16 @@ struct WatchPanel: View {
     @State private var confirmed = false
     @State private var hours = 12
     @State private var bridge = false
+    private var provider: (any ResumeProvider)? { model.providers.resume(for: session.host) }
     private var end: Date { model.watching ? (model.ledger.end ?? Date()) : Date().addingTimeInterval(Double(hours * 3600)) }
     var body: some View {
         VStack(alignment: .leading, spacing: 17) {
             PanelTitle(title: model.watching ? ui("watch.add") : ui("watch.only"), hint: ui("watch.hint"))
             HStack(spacing: 10) {
-                ServiceIcon(service: session.host.service, size: 32)
+                ServiceIcon(host: session.host, providers: model.providers, size: 32)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(session.safeTitle(ui)).fontWeight(.semibold).lineLimit(2)
-                    Text("\(session.host.label)  ·  \(session.shortID)  ·  \(session.phase.label(ui))").font(.caption).foregroundStyle(.secondary)
+                    Text("\(model.providers.displayName(for: session.host))  ·  \(session.shortID)  ·  \(session.phase.label(ui))").font(.caption).foregroundStyle(.secondary)
                 }
             }
             Divider()
@@ -209,14 +228,14 @@ struct WatchPanel: View {
             Toggle(ui("watch.setTime"), isOn: $custom)
             if custom {
                 DatePicker(ui("watch.localTime"), selection: $earliest, in: Date()..., displayedComponents: [.date, .hourAndMinute])
-                if session.host != .codex {
+                if provider?.allowsOffline == true && provider?.usage != nil {
                     Toggle(ui("watch.offline"), isOn: $fallback)
                 }
                 if earliest >= end { Text(ui("watch.beforeEnd")).foregroundStyle(.orange) }
             }
-            Text(ui("watch.end", ["time":ui.time(end)]))
+            Text(ui(provider?.usage == nil ? "menu.until" : "watch.end", ["time":ui.time(end)]))
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            if session.host == .desktop && !model.inventory.bridgeOnline {
+            if session.host == .desktop && !model.bridgeOnline {
                 Button(ui("watch.connect")) { bridge = true }.buttonStyle(.link)
             }
             HStack {
@@ -226,7 +245,7 @@ struct WatchPanel: View {
                     model.watch(session, at: custom ? earliest : nil, offline: custom && fallback, confirmed: confirmed, hours: hours)
                     dismiss()
                 }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
-                    .disabled((session.manualEligible && !confirmed) || (custom && earliest >= end))
+                    .disabled(provider == nil || (session.manualEligible && !confirmed) || (custom && earliest >= end))
             }
         }.padding(25).frame(width: 470)
             .onAppear {
@@ -254,6 +273,7 @@ struct StopPanel: View {
 struct BridgePanel: View {
     @ObservedObject var model: Controller
     var preview: Localizer? = nil
+    @State private var updated = false
     private var ui: Localizer { preview ?? model.ui }
     @Environment(\.dismiss) var dismiss
     var body: some View {
@@ -266,15 +286,19 @@ struct BridgePanel: View {
                 Spacer()
                 if !model.connectorInstalled {
                     Button(ui("bridge.install")) { model.installConnector() }
-                } else { Text(ui("bridge.installed")).foregroundStyle(Color.ocean) }
+                } else {
+                    Text(ui("bridge.installed")).foregroundStyle(Color.ocean)
+                    Button(ui("bridge.update")) { updated = model.installConnector() }.disabled(updated)
+                }
             }
-            Label(ui("bridge.stepEnable"), systemImage: model.inventory.bridgeOnline ? "checkmark.circle.fill" : "2.circle")
+            if updated { Text(ui("bridge.updated")).font(.callout).fixedSize(horizontal: false, vertical: true) }
+            Label(ui("bridge.stepEnable"), systemImage: model.bridgeOnline ? "checkmark.circle.fill" : "2.circle")
                 .fixedSize(horizontal: false, vertical: true)
             Text(ui("bridge.help"))
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if let warning = model.warning { Text(ui.render(warning)).font(.caption).foregroundStyle(.orange) }
             HStack {
-                Tag(name: model.inventory.bridgeOnline ? ui("bridge.online") : ui("bridge.pending"), color: model.inventory.bridgeOnline ? .ocean : .statusGold)
+                Tag(name: model.bridgeOnline ? ui("bridge.online") : ui("bridge.pending"), color: model.bridgeOnline ? .ocean : .statusGold)
                 Spacer()
                 Button(ui("bridge.open")) {
                     let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.antigravity")

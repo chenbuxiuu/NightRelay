@@ -23,6 +23,7 @@ final class WakeGuard {
 @MainActor
 final class Controller: ObservableObject {
     let paths: Paths
+    let providers: ProviderRegistry
     private let store: Store
     private var lock: SingleInstance?
     private var wake = WakeGuard()
@@ -33,7 +34,8 @@ final class Controller: ObservableObject {
     @Published private(set) var inventory = Inventory()
     @Published private(set) var quotas = [Service: Quota]()
     @Published private(set) var fetching = Set<Service>()
-    @Published private var dispatch = DispatchState()
+    private var lastFetch = [Service: Date]()
+    @Published private var dispatch: DispatchState
     var inflight: [String: Host] { dispatch.inflight }
     var codexOwners: Set<String> { dispatch.codexOwners }
     @Published private(set) var scanning = false
@@ -43,6 +45,9 @@ final class Controller: ObservableObject {
     @Published var connectorInstalled = false
     var onState: (() -> Void)?
     var awake: Bool { wake.active }
+    var bridgeOnline: Bool {
+        providers.resume(for: .desktop) != nil && inventory.lastRead != nil && inventory.blockers[.desktop] == nil
+    }
     var watching: Bool { ledger.running(now) && fatal == nil }
     var total: Int { ledger.watches.count }
     var access: [Session] { inventory.sessions.filter { $0.phase == .quota || $0.phase == .active || $0.manualEligible } }
@@ -59,21 +64,23 @@ final class Controller: ObservableObject {
         guard watching, let end = ledger.end else { return nil }
         let later = ledger.watches.values.compactMap { item -> Date? in
             guard let s = inventory.find(item.id) else { return nil }
-            return ledger.beyondEnd(item, session:s, quota:quotas[item.host.service])
+            return ledger.beyondEnd(item, session: s, quota: quota(for: item), providers: providers)
         }
         guard let first = later.min() else { return nil }
         return ui(later.count == 1 ? "status.deadline.one" : "status.deadline.other",
                   ["end":ui.time(end,relativeTo:now), "count":String(later.count), "next":ui.time(first,relativeTo:now)])
     }
     private var lastClock: Date?
-    init(paths: Paths = Paths()) {
+    init(paths: Paths = Paths(), providers: ProviderRegistry = .builtIn) {
         self.paths = paths
+        self.providers = providers
+        self.dispatch = DispatchState(providers: providers)
         self.store = Store(paths: paths)
         self.languages = LanguageCatalog.bundled.addingFiles(in: paths.languages)
         connectorInstalled = Connector.installed(paths)
         do {
             lock = try SingleInstance(paths: paths)
-            var saved = try store.read()
+            var saved = try store.read(providers: providers)
             let previous = saved
             saved.recover(now: Date())
             if saved.armed && !saved.running(Date()) { saved.stop(at: Date(), timedOut: true) }
@@ -196,10 +203,14 @@ final class Controller: ObservableObject {
         }
         if commit(next) { refresh() }
     }
-    func gate(_ w: Watch) -> Gate {
-        ledger.gate(w, inventory: inventory, quota: quotas[w.host.service], now: now)
+    private func quota(for watch: Watch) -> Quota? {
+        guard let service = providers.resume(for: watch.host)?.usage else { return nil }
+        return quotas[service]
     }
-    func installConnector() {
+    func gate(_ w: Watch) -> Gate {
+        ledger.gate(w, inventory: inventory, quota: quota(for: w), now: now, providers: providers)
+    }
+    @discardableResult func installConnector() -> Bool {
         do {
             guard let base = Bundle.main.executableURL?.deletingLastPathComponent().deletingLastPathComponent() else {
                 throw RelayError("error.useBundle")
@@ -207,17 +218,22 @@ final class Controller: ObservableObject {
             try Connector.install(paths, from: base.appendingPathComponent("Helpers/RelayBridge"), ui:ui)
             connectorInstalled = true
             scan()
-        } catch { warning = (error as? RelayError)?.message ?? .literal(error.localizedDescription) }
+            return true
+        } catch {
+            warning = (error as? RelayError)?.message ?? .literal(error.localizedDescription)
+            return false
+        }
     }
     func refresh() {
         now = Date()
         scan()
-        Service.allCases.forEach(fetch)
+        for provider in providers.usages { fetch(provider.id) }
     }
     func tick() {
         now = Date()
         if let lastClock, lastClock.timeIntervalSince(now) > 120 {
             quotas = [:]
+            lastFetch = [:]
         }
         lastClock = now
         if ledger.armed && !watching && fatal == nil {
@@ -227,7 +243,7 @@ final class Controller: ObservableObject {
         }
         guard fatal == nil, watching || !inflight.isEmpty || NSApp.windows.contains(where: { $0.isVisible && $0.canBecomeMain }) else { return }
         scan()
-        for service in Service.allCases where shouldFetch(service) { fetch(service) }
+        for provider in providers.usages where shouldFetch(provider.id) { fetch(provider.id) }
     }
     private func shouldFetch(_ service: Service) -> Bool {
         guard let q = quotas[service] else { return true }
@@ -239,11 +255,9 @@ final class Controller: ObservableObject {
     private func scan() {
         guard !scanning, fatal == nil else { return }
         scanning = true
-        let paths = paths
+        let paths = paths, providers = providers
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            var snapshot = Scanner(paths: paths).load()
-            snapshot.bridgeOnline = LocalWire.online(paths)
-            let result = snapshot
+            let result = Scanner(paths: paths, providers: providers).load()
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.inventory = result
@@ -254,34 +268,39 @@ final class Controller: ObservableObject {
         }
     }
     func fetch(_ service: Service) {
-        guard !fetching.contains(service), fatal == nil else { return }
+        guard providers.usage(for: service) != nil, !fetching.contains(service), fatal == nil else { return }
         fetching.insert(service)
-        let paths = paths
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let quota = UsageReader(paths: paths).fetch(service)
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.quotas[service] = quota
-                self.fetching.remove(service)
-                if self.watching { self.scan() }
-            }
+        let reader = UsageReader(paths: paths, providers: providers)
+        Task(priority: .utility) { [weak self] in
+            let quota = await reader.fetch(service)
+            guard let self else { return }
+            self.quotas[service] = quota
+            self.lastFetch[service] = Date()
+            self.fetching.remove(service)
+            if self.watching { self.scan() }
         }
     }
     private func evaluate() {
         now = Date()
         guard ledger.armed, fatal == nil else { return }
         var next = ledger
-        next.reconcile(inventory, now: now)
+        next.reconcile(inventory, now: now, providers: providers)
         guard commit(next), watching else { return }
         for w in ledger.watches.values.sorted(by: { $0.enrolled < $1.enrolled }) {
-            let service = w.host.service
-            guard dispatch.canSubmit(w, now: now), !fetching.contains(service) else { continue }
+            guard dispatch.canSubmit(w, now: now) else { continue }
+            let service = providers.resume(for: w.host)?.usage
+            if let service, fetching.contains(service) { continue }
             switch gate(w) {
-            case .refresh: fetch(service)
+            case .refresh:
+                // If a provider returns a cached reading, wait for a later
+                // scan instead of immediately repeating fetch → scan → fetch.
+                if let service, now.timeIntervalSince(lastFetch[service] ?? .distantPast) >= 5 {
+                    fetch(service)
+                }
             case .holding: continue
             case .ready:
                 var reserved = ledger
-                guard let job = reserved.reserve(w, inventory: inventory, quota: quotas[service], now: now),
+                guard let job = reserved.reserve(w, inventory: inventory, quota: quota(for: w), now: now, providers: providers),
                       commit(reserved) else { continue }
                 run(job)
             }
@@ -290,11 +309,11 @@ final class Controller: ObservableObject {
     private func run(_ job: Job) {
         let key = job.session.id
         dispatch.start(key, host: job.session.host, now: now)
-        if job.session.host != .desktop { handoffs.insert(key) }
+        if providers.resume(for: job.session.host)?.keepsAwakeDuringResume == true { handoffs.insert(key) }
         keepAwake()
-        let paths = paths
+        let runner = Runner(paths: paths, providers: providers)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            Runner(paths: paths).execute(job) { outcome in
+            runner.execute(job) { outcome in
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     self.dispatch.received(key, outcome: outcome)
@@ -343,7 +362,7 @@ extension Controller {
             inventory.sessions[i].phase = .quota
             inventory.sessions[i].retryAt = now.addingTimeInterval(720)
         }
-        active.reconcile(inventory, now:now)
+        active.reconcile(inventory, now:now, providers:providers)
         ledger = active
     }
     func exampleResetTimes(restricted: Bool) {
@@ -367,7 +386,7 @@ extension Controller {
         let english = ui.id == "en"
         let a = Session(host:.codex,uuid:UUID().uuidString,title:english ? "Update project docs and build scripts" : "整理项目文档和构建脚本",folder:"/tmp/Studio",time:now,phase:.active,revision:"0",input:"0")
         let b = Session(host:.desktop,uuid:UUID().uuidString,title:english ? "Improve chart layout on mobile" : "优化图表的移动端布局",folder:"/tmp/Atlas",time:now,phase:scenario == .unlimited ? .quota : .active,revision:"1",input:"1")
-        inventory = Inventory(sessions:[a,b],bridgeOnline:true,agyInstalled:true,codexInstalled:true,lastRead:now)
+        inventory = Inventory(sessions:[a,b],lastRead:now)
         let short = Window(fraction:0.68,reset:now.addingTimeInterval(9700),short:true,name:"usage.short")
         let week = Window(fraction:0.82,reset:now.addingTimeInterval(93000),short:false,name:"usage.week")
         switch scenario {

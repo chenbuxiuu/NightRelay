@@ -1,6 +1,6 @@
 import Foundation
 @main enum LiveCheck {
-    static func main() throws {
+    static func main() async throws {
         let paths = Paths()
         let inv = Scanner(paths: paths).load()
         print("scan issues", inv.issues)
@@ -11,9 +11,9 @@ import Foundation
         if let session = inv.sessions.first(where: { $0.host == .desktop }) {
             print("desktop inspect", try LocalWire.call(Wire(action:"inspect",uuid:session.uuid), paths:paths, timeout:10))
         }
-        for service in Service.allCases {
-            let quota = UsageReader(paths: paths).fetch(service)
-            print("usage", service, quota.error ?? "OK", quota.buckets.count, "groups", quota.buckets.map { $0.windows.map(\.name) })
+        for provider in ProviderRegistry.builtIn.usages {
+            let quota = await UsageReader(paths: paths).fetch(provider.id)
+            print("usage", provider.name, quota.error ?? "OK", quota.buckets.count, "groups", quota.buckets.map { $0.windows.map(\.name) })
         }
     }
 }

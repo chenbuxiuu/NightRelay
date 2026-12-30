@@ -106,15 +106,16 @@ enum Classification {
 
 struct Scanner {
     var paths: Paths
+    var providers: ProviderRegistry = .builtIn
+
     func load() -> Inventory {
         var result = Inventory()
-        for host in Host.allCases {
-            do { result.sessions += try sessions(host) }
-            catch { result.issues[host] = (error as? RelayError)?.message ?? .literal(error.localizedDescription) }
+        for provider in providers.resumes {
+            result.blockers[provider.id] = provider.blocker(paths: paths)
+            do { result.sessions += try sessions(provider.id) }
+            catch { result.issues[provider.id] = (error as? RelayError)?.message ?? .literal(error.localizedDescription) }
         }
         result.sessions.sort { $0.time > $1.time }
-        result.agyInstalled = paths.agy != nil
-        result.codexInstalled = paths.codex != nil
         result.lastRead = Date()
         return result
     }
@@ -123,12 +124,25 @@ struct Scanner {
         return current
     }
     func sessions(_ host: Host, only: String? = nil) throws -> [Session] {
-        if let only, UUID(uuidString: only) == nil { return [] }
-        let base = paths.data(host)
-        guard FileManager.default.fileExists(atPath: base.path) else { return [] }
-        return try host == .codex ? codex(base, only: only) : google(host, base, only: only)
+        guard let provider = providers.resume(for: host) else { throw RelayError("gate.unreadable") }
+        let rows = try provider.sessions(paths: paths, only: only)
+        // A provider must never supply another channel's sessions or an
+        // ambiguous match during the last check before a handoff. Slashes
+        // separate the host, session and revision in persisted receipt keys.
+        var seen = Set<String>()
+        for row in rows {
+            guard row.host == host, !row.uuid.isEmpty, !row.uuid.contains("/"), only == nil || row.uuid == only,
+                  seen.insert(row.uuid).inserted else { throw RelayError("error.invalidID") }
+        }
+        return rows
     }
-    private func codex(_ base: URL, only: String?) throws -> [Session] {
+}
+
+enum LocalSessions {
+    static func codex(paths: Paths, only: String?) throws -> [Session] {
+        if let only, UUID(uuidString: only) == nil { return [] }
+        let base = paths.data(.codex)
+        guard FileManager.default.fileExists(atPath: base.path) else { return [] }
         let fm = FileManager.default
         let index = try ReadDB(base.appendingPathComponent("state_5.sqlite"))
         let history = try ReadDB(base.appendingPathComponent("thread_history_1.sqlite"))
@@ -175,7 +189,8 @@ struct Scanner {
         }
         return all.compactMap { $0 }
     }
-    private func google(_ host: Host, _ base: URL, only: String?) throws -> [Session] {
+    static func google(_ host: Host, base: URL, only: String?) throws -> [Session] {
+        if let only, UUID(uuidString: only) == nil { return [] }
         let indexURL = base.appendingPathComponent("conversation_summaries.db")
         guard FileManager.default.fileExists(atPath: indexURL.path) else { return [] }
         let index = try ReadDB(indexURL)
@@ -242,4 +257,3 @@ struct Scanner {
         return first.hasPrefix("/") ? first : ""
     }
 }
-

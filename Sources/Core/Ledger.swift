@@ -1,7 +1,7 @@
 import Foundation
 
 struct Preferences: Codable, Equatable {
-    var automatic: Set<Host> = [.codex, .desktop, .cli]
+    var automatic = Set(ProviderRegistry.builtIn.resumes.map(\.id))
     var stayAwake = true
     var hours = 12
     var dailyLimit = 3
@@ -72,20 +72,28 @@ enum Outcome {
 /// Serialize submissions for an account, not the entire lifetime of each
 /// coding session. In particular a managed turn may run for many hours.
 struct DispatchState {
+    // A standalone host has its own lane even if its ID matches a service.
+    private enum Lane: Hashable { case usage(Service), host(Host) }
+    private let providers: ProviderRegistry
+    init(providers: ProviderRegistry = .builtIn) { self.providers = providers }
+    private func lane(_ host: Host) -> Lane {
+        if let service = providers.resume(for: host)?.usage { return .usage(service) }
+        return .host(host)
+    }
     private(set) var inflight = [String: Host]()
     private(set) var codexOwners = Set<String>()
     private var submitting = Set<String>()
-    private var lastDispatch = [Service: Date]()
+    private var lastDispatch = [Lane: Date]()
     func canSubmit(_ item: Watch, now: Date) -> Bool {
-        let service = item.host.service
-        return inflight[item.id] == nil &&
-            !submitting.contains { inflight[$0]?.service == service } &&
-            now.timeIntervalSince(lastDispatch[service] ?? .distantPast) >= 30
+        let key = lane(item.host)
+        return providers.resume(for: item.host) != nil && inflight[item.id] == nil &&
+            !submitting.contains { inflight[$0].map(lane) == key } &&
+            now.timeIntervalSince(lastDispatch[key] ?? .distantPast) >= 30
     }
     mutating func start(_ id: String, host: Host, now: Date) {
         inflight[id] = host
         submitting.insert(id)
-        lastDispatch[host.service] = now
+        lastDispatch[lane(host)] = now
     }
     mutating func received(_ id: String, outcome: Outcome) {
         submitting.remove(id)
@@ -139,10 +147,11 @@ struct Ledger: Codable, Equatable {
         self.end = until
         record(Message("log.extended", ["time":.time(until,relativeTo:now)]), now: now)
     }
-    func beyondEnd(_ item: Watch, session: Session, quota: Quota?) -> Date? {
+    func beyondEnd(_ item: Watch, session: Session, quota: Quota?, providers: ProviderRegistry = .builtIn) -> Date? {
         guard let end, session.phase == .quota, item.event == session.event,
               receipts[session.event] == nil else { return nil }
-        let reset = quota?.applicable(to: session).compactMap(\.nextReset).max()
+        let usage = providers.resume(for: item.host)?.usage.flatMap(providers.usage)
+        let reset = quota.flatMap { usage?.applicableBuckets(in: $0, for: session).compactMap(\.nextReset).max() }
         return [session.retryAt, reset, item.notBefore, item.retryAfter].compactMap { $0 }.filter { $0 >= end }.max()
     }
     mutating func enroll(_ s: Session, auto: Bool, notBefore: Date? = nil, offline: Bool = false,
@@ -169,7 +178,7 @@ struct Ledger: Codable, Equatable {
         ignored[id + "/" + w.input] = now
         record("log.removed", id, now: now)
     }
-    mutating func reconcile(_ inventory: Inventory, now: Date) {
+    mutating func reconcile(_ inventory: Inventory, now: Date, providers: ProviderRegistry = .builtIn) {
         guard armed else { return }
         guard running(now), let start else { stop(at: now, timedOut: true); return }
         // Keep receipt history across relaunches and pauses. Only old events
@@ -180,7 +189,9 @@ struct Ledger: Codable, Equatable {
             // The desktop may be showing our pending queue entry. The
             // submitter owns reconciliation until it has checked its receipt.
             if let event = item.event, receipts[event]?.state == "reserved" { continue }
-            guard inventory.issues[item.host] == nil else { continue }
+            // Missing integrations can return in a later build. Keep their
+            // watches dormant until then or until the monitoring period ends.
+            guard providers.resume(for: item.host) != nil, inventory.issues[item.host] == nil else { continue }
             guard let session = inventory.find(key) else {
                 watches[key] = nil
                 record("log.missing", key, now: now)
@@ -207,24 +218,23 @@ struct Ledger: Codable, Equatable {
             record(message, key, now: now)
         }
         for s in inventory.sessions where s.phase == .quota && settings.automatic.contains(s.host) {
-            guard inventory.issues[s.host] == nil, s.time >= start, s.time <= now,
+            guard providers.resume(for: s.host) != nil, inventory.issues[s.host] == nil, s.time >= start, s.time <= now,
                   ignored[s.id + "/" + s.input] == nil, receipts[s.event] == nil else { continue }
             enroll(s, auto: true, now: now)
         }
     }
-    func gate(_ item: Watch, inventory: Inventory, quota: Quota?, now: Date) -> Gate {
+    func gate(_ item: Watch, inventory: Inventory, quota: Quota?, now: Date, providers: ProviderRegistry = .builtIn) -> Gate {
         guard running(now) else { return .holding("gate.paused") }
-        guard inventory.issues[item.host] == nil, let s = inventory.find(item.id) else { return .holding("gate.unreadable") }
+        guard let host = providers.resume(for: item.host), inventory.issues[item.host] == nil,
+              let s = inventory.find(item.id), s.host == item.host else { return .holding("gate.unreadable") }
         guard s.phase != .active else { return .holding("gate.active") }
         guard s.input == item.input, s.event == item.event,
               s.phase == .quota || (item.errorConfirmed && s.phase == .failed && s.manualEligible),
               receipts[s.event] == nil else { return .holding("gate.changed") }
         let past = receipts.values.filter { $0.key == s.id && now.timeIntervalSince($0.at) < 86400 }
         if past.count >= settings.dailyLimit { return .holding("gate.daily") }
-        if item.host == .desktop && !inventory.bridgeOnline { return .holding("gate.connect") }
-        if item.host == .cli && !inventory.agyInstalled { return .holding("error.missingAgy") }
-        if item.host == .codex && !inventory.codexInstalled { return .holding("error.missingCodex") }
-        if let next = beyondEnd(item, session: s, quota: quota) {
+        if let reason = inventory.blockers[item.host] { return .holding(reason) }
+        if let next = beyondEnd(item, session: s, quota: quota, providers: providers) {
             return .holding(Message("gate.late", ["time":.time(next,relativeTo:now)]))
         }
         if let retry = item.retryAfter, retry > now {
@@ -235,10 +245,14 @@ struct Ledger: Codable, Equatable {
         let earliest = [s.retryAt, item.notBefore, coolDown, s.time.addingTimeInterval(40), item.enrolled.addingTimeInterval(5)]
             .compactMap { $0 }.max()!
         if earliest > now { return .holding(Message("gate.earliest", ["time":.time(earliest,relativeTo:now,seconds:true)])) }
+        guard let service = host.usage else {
+            return host.readyWithoutUsage(s, now: now) ? .ready : .holding("gate.limited")
+        }
+        guard let usage = providers.usage(for: service) else { return .holding("error.usage") }
         guard let quota, quota.checked >= item.enrolled, quota.checked >= s.time,
               quota.checked <= now.addingTimeInterval(5) else { return .refresh }
         if let issue = quota.error {
-            if item.offlineOnce && item.notBefore != nil && s.host != .codex && quota.checked >= earliest &&
+            if item.offlineOnce && item.notBefore != nil && host.allowsOffline && quota.checked >= earliest &&
                 now.timeIntervalSince(quota.checked) <= 60 { return .ready }
             if now.timeIntervalSince(quota.checked) > 120 { return .refresh }
             return .holding(Message("gate.unavailable", ["reason":issue]))
@@ -246,7 +260,7 @@ struct Ledger: Codable, Equatable {
         if let required = s.account, required != quota.account {
             return .holding("gate.account")
         }
-        let buckets = quota.applicable(to: s)
+        let buckets = usage.applicableBuckets(in: quota, for: s)
         guard !buckets.isEmpty else { return .holding("gate.missingModel") }
         if buckets.contains(where: { !$0.isAvailable }) {
             let reset = buckets.compactMap(\.nextReset).max()
@@ -261,8 +275,9 @@ struct Ledger: Codable, Equatable {
         guard quota.checked >= earliest, now.timeIntervalSince(quota.checked) < 60 else { return .refresh }
         return .ready
     }
-    mutating func reserve(_ item: Watch, inventory: Inventory, quota: Quota?, now: Date) -> Job? {
-        guard watches[item.id] == item, gate(item, inventory: inventory, quota: quota, now: now) == .ready,
+    mutating func reserve(_ item: Watch, inventory: Inventory, quota: Quota?, now: Date,
+                          providers: ProviderRegistry = .builtIn) -> Job? {
+        guard watches[item.id] == item, gate(item, inventory: inventory, quota: quota, now: now, providers: providers) == .ready,
               let session = inventory.find(item.id), let end else { return nil }
         let token = UUID()
         receipts[session.event] = Receipt(token: token, key: session.id, at: now, state: "reserved", manualError: item.errorConfirmed)

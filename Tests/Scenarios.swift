@@ -14,7 +14,7 @@ struct Suite {
                 phase: .quota, revision: turn, input: turn, account: "sample")
     }
     func inv(_ session: Session) -> Inventory {
-        Inventory(sessions: [session], bridgeOnline: true, agyInstalled: true, codexInstalled: true, lastRead: now)
+        Inventory(sessions: [session], lastRead: now)
     }
     func allowance(_ short: Double = 1, _ week: Double = 1, checked: Date? = nil) -> Quota {
         let a = Window(fraction: short, reset: now.addingTimeInterval(500), short: true, name: "5 小时")
@@ -126,7 +126,7 @@ struct Suite {
                         time:session.time, phase:.quota, revision:"12-15", input:"12")
         var gi = inv(g)
         let gl = startedArray(g)
-        gi.bridgeOnline = false
+        gi.blockers[.desktop] = "gate.connect"
         try expect(gl.gate(gl.watches[g.id]!,inventory:gi,quota:allowance(),now:now) != .ready,"bridge missing")
         g.phase = .failed
         g.manualEligible = true

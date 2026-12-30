@@ -36,21 +36,78 @@ struct Quota: Equatable {
     static func unavailable(_ text: Message, at now: Date = Date()) -> Quota {
         Quota(checked: now, buckets: [], error: text)
     }
-    func applicable(to session: Session) -> [Bucket] {
-        if session.host == .codex {
-            // A model-specific limit must not be mistaken for an ordinary one.
-            let specific = buckets.filter { $0.id != "codex" && session.model?.lowercased() == $0.id.lowercased() }
-            if !specific.isEmpty { return specific }
-            return buckets
+}
+
+struct UsageReader {
+    let paths: Paths
+    var providers: ProviderRegistry = .builtIn
+    func fetch(_ service: Service) async -> Quota {
+        guard let provider = providers.usage(for: service) else { return .unavailable("error.usage") }
+        do {
+            let quota = try await provider.fetchUsage(paths: paths)
+            if let error = quota.error { return .unavailable(error) }
+            guard quota.checked.timeIntervalSince1970.isFinite, quota.checked.timeIntervalSinceNow <= 5,
+                  !quota.buckets.isEmpty, Set(quota.buckets.map(\.id)).count == quota.buckets.count,
+                  quota.buckets.allSatisfy({ $0.windows.allSatisfy { (0...1).contains($0.fraction) } }) else {
+                return .unavailable("error.usageFormat")
+            }
+            return quota
+        } catch let e as RelayError { return .unavailable(e.message) }
+        catch { return .unavailable("error.usage") }
+    }
+}
+
+/// Process pipes may block for tens of seconds, even for a small response.
+private func queryCLI(_ operation: @escaping @Sendable () throws -> Quota) async throws -> Quota {
+    try await withCheckedThrowingContinuation { continuation in
+        DispatchQueue.global(qos: .utility).async {
+            continuation.resume(with: Result { try operation() })
         }
+    }
+}
+
+struct CodexUsage: UsageProvider {
+    let id: Service = .codex
+    let name = "Codex"
+    let icon = ProviderIcon(light: "icon-codex-light.png", dark: "icon-codex-dark-color.png",
+                            app: "ChatGPT", bundleID: "com.openai.codex")
+    let accent: UsageAccent = .neutral
+    func fetchUsage(paths: Paths) async throws -> Quota {
+        try await queryCLI {
+            guard let program = paths.codex else { throw RelayError("error.missingCodex") }
+            return try CodexRPC(program, home: paths.home).readLimits()
+        }
+    }
+    func applicableBuckets(in quota: Quota, for session: Session) -> [Bucket] {
+        let specific = quota.buckets.filter { $0.id != "codex" && session.model?.lowercased() == $0.id.lowercased() }
+        return specific.isEmpty ? quota.buckets : specific
+    }
+}
+
+struct AntigravityUsage: UsageProvider {
+    let id: Service = .google
+    let name = "Antigravity"
+    let icon = ProviderIcon(light: "icon.icns", app: "Antigravity", bundleID: "com.google.antigravity")
+    let accent: UsageAccent = .ocean
+    func fetchUsage(paths: Paths) async throws -> Quota {
+        try await queryCLI {
+            guard let program = paths.agy else { throw RelayError("error.missingAgy") }
+            let child = try Child(program, ["usage", "--json"], at: paths.home)
+            let (status, bytes) = try child.collect(timeout: 40)
+            guard status == 0, let obj = try JSONSerialization.jsonObject(with: bytes) as? JSON else {
+                throw RelayError("error.agNetwork")
+            }
+            return try Quotas.google(obj)
+        }
+    }
+    func applicableBuckets(in quota: Quota, for session: Session) -> [Bucket] {
         let model = session.model?.lowercased() ?? ""
-        let relevant = buckets.filter { b in
+        let relevant = quota.buckets.filter { b in
             let key = (b.id + " " + b.title).lowercased()
             return model.contains("gemini") ? key.contains("gemini") :
                    (model.contains("claude") || model.contains("gpt")) && (key.contains("claude") || key.contains("gpt"))
         }
-        // A group cannot always be inferred. Wait for all groups in that case.
-        return relevant.isEmpty ? buckets : relevant
+        return relevant.isEmpty ? quota.buckets : relevant
     }
 }
 

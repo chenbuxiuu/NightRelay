@@ -2,19 +2,21 @@ import SwiftUI
 
 struct UsageCard: View {
     @ObservedObject var model: Controller
-    let service: Service
+    let provider: any UsageProvider
     let connect: () -> Void
     @State private var group = ""
     @Environment(\.colorScheme) private var scheme
 
     private var ui: Localizer { model.ui }
+    private var service: Service { provider.id }
     private var quota: Quota? { model.quotas[service] }
     private var selection: Bucket? { quota?.buckets.first { $0.id == group } ?? quota?.buckets.first }
     private var connectedColor: Color { scheme == .dark ? .mint : .ocean }
     private var accent: Color {
-        switch service {
-        case .codex: return scheme == .dark ? Color(red: 0.61, green: 0.7, blue: 1) : .ink
-        case .google: return connectedColor
+        switch provider.accent {
+        case .neutral: return scheme == .dark ? Color(red: 0.61, green: 0.7, blue: 1) : .ink
+        case .ocean: return connectedColor
+        case .standard: return .accentColor
         }
     }
 
@@ -52,11 +54,12 @@ struct UsageCard: View {
 
     private var header: some View {
         HStack(spacing: 7) {
-            ServiceIcon(service: service, size: 26)
+            ServiceIcon(provider: provider, size: 26)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
-                    Text(service == .codex ? "Codex" : "Antigravity")
-                        .font(.system(size: 13.5, weight: .semibold)).fixedSize()
+                    Text(provider.name)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .lineLimit(1).layoutPriority(1).help(provider.name)
                     Spacer(minLength: 0)
                     serviceStatus
                 }
@@ -69,8 +72,7 @@ struct UsageCard: View {
     }
 
     @ViewBuilder private var serviceStatus: some View {
-        switch service {
-        case .codex:
+        if model.providers.resume(for: .codex)?.usage == service {
             if let quota, quota.error == nil {
                 let desktop = model.ledger.settings.usesDesktop
                 status(ui(desktop ? "settings.inApp" : "settings.managed"),
@@ -78,8 +80,8 @@ struct UsageCard: View {
                     .foregroundStyle(connectedColor)
                     .help(ui("usage.routeHelp"))
             }
-        case .google:
-            let online = model.inventory.bridgeOnline
+        } else if model.providers.resume(for: .desktop)?.usage == service {
+            let online = model.bridgeOnline
             Button(action: connect) {
                 status(ui(online ? "usage.connected" : "usage.connect"),
                        symbol: online ? "checkmark.circle.fill" : "link")
@@ -87,6 +89,8 @@ struct UsageCard: View {
             }
             .buttonStyle(.plain)
             .help(ui(online ? "bridge.connected" : "bridge.connect"))
+        } else {
+            status()
         }
     }
 
@@ -115,11 +119,11 @@ struct UsageCard: View {
         }.frame(height: 14)
     }
 
-    @ViewBuilder private func status(_ title: String, symbol: String) -> some View {
+    @ViewBuilder private func status(_ title: String? = nil, symbol: String? = nil) -> some View {
         if let bucket = selection, bucket.hardStop, !bucket.windows.contains(where: \.exhausted) {
             compactLabel(ui("usage.restricted"), symbol: "exclamationmark.triangle.fill")
                 .foregroundStyle(Color.statusGold)
-        } else {
+        } else if let title, let symbol {
             compactLabel(title, symbol: symbol)
         }
     }

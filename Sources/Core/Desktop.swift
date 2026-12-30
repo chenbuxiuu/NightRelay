@@ -5,8 +5,8 @@ import Foundation
 /// The short-lived stdio client submits one queue entry without taking ownership.
 struct DesktopCodex {
     let paths: Paths
-    var owns: ((String) -> Bool)? = nil
-    var openChat: ((String) throws -> Void)? = nil
+    var owns: (@Sendable (String) -> Bool)? = nil
+    var openChat: (@Sendable (String) throws -> Void)? = nil
     var timeout: TimeInterval = 25
 
     static func link(_ id: String) -> URL? {
@@ -52,11 +52,10 @@ struct DesktopCodex {
         }
     }
 
-    func send(_ job: Job, _ rpc: CodexRPC) throws -> Outcome {
+    func send(_ job: Job, _ rpc: CodexRPC, context: ResumeContext) throws -> Outcome {
         let s = job.session, id = s.uuid
         guard s.host == .codex, Self.link(id) != nil else { throw RelayError("error.invalidChat") }
-        let check = Check(paths: paths)
-        _ = try check.stillValid(job)
+        _ = try context.check.stillValid(job)
         if !loaded(id) {
             try open(id)
             let limit = Date().addingTimeInterval(min(20,timeout))
@@ -66,7 +65,7 @@ struct DesktopCodex {
         try rpc.verifyLimits(s)
         try rpc.verifyTurn(s)
         guard try rpc.queued(id).isEmpty, loaded(id) else { throw RelayError("error.queueOccupied") }
-        _ = try check.stillValid(job)
+        try context.beginSubmission()
         let token = job.token.uuidString.lowercased()
         // Once add has been attempted, a missing acknowledgment cannot justify
         // a second send. Only a confirmed deletion of our own item is retryable.
@@ -82,7 +81,7 @@ struct DesktopCodex {
             repeat {
                 if try delivered(id, token) { return .desktopStarted }
                 guard Store(paths:paths).permits(event:s.event,token:job.token),
-                      let current = try? Scanner(paths:paths).single(s),
+                      let current = try? Scanner(paths: paths, providers: context.check.providers).single(s),
                       current.revision == s.revision, current.phase == .waiting || current.phase == .quota else { break }
                 if Date() >= deadline { break }
                 Thread.sleep(forTimeInterval: 0.5)
@@ -116,4 +115,3 @@ struct DesktopCodex {
         return !match.isEmpty
     }
 }
-

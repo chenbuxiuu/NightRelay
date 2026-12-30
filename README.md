@@ -32,6 +32,10 @@ The interface defaults to Simplified Chinese. Press **⌘,** and select **语言
 
 NightRelay checks `~/.local/bin`, `/opt/homebrew/bin`, and `/usr/local/bin` for `agy`, then looks inside the app. To bundle a local copy, put the executable for your Mac in `.tools/agy` before building. The build verifies its Google signature.
 
+### Add a provider
+
+Implement `UsageProvider` for quota cards, `ResumeProvider` for task recovery, or both. Register each implementation in [ProviderRegistry.builtIn](Sources/Core/Providers.swift) and rebuild. Before enabling a new recovery source with an older Antigravity connector, click its status, select **Update connector**, then turn NightRelay off and back on in Automations.
+
 ### Monitor a task
 
 1. If the task has **already stopped**, use **Select Task**. Use **Start Monitoring** to watch for new interruptions and set a deadline and daily limit.
@@ -69,6 +73,10 @@ open dist/NightRelay.app
 | Antigravity CLI | 安装并登录 [`agy`](https://antigravity.google/docs/getting-started/?tab=cli)。NightRelay 也通过它查询两个 Antigravity 客户端共用的额度。 |
 
 NightRelay 会依次在 `~/.local/bin`、`/opt/homebrew/bin`、`/usr/local/bin` 和应用包中查找 `agy`。如需将其打包，可在构建前把适合本机架构的可执行文件放入 `.tools/agy`。构建脚本会校验其 Google 签名。
+
+### 扩展渠道
+
+查询用量实现 `UsageProvider`，自动续跑实现 `ResumeProvider`，也可以同时接入两项功能。把实现加入 [ProviderRegistry.builtIn](Sources/Core/Providers.swift) 后重新构建。若已安装旧版 Antigravity 连接组件，首次启用新续跑来源前，点击连接状态并选择「更新组件」，再到自动化中关闭并重新启用 NightRelay。详见[渠道接入示例](docs/PROVIDERS.md)。
 
 ### 守候任务
 

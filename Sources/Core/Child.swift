@@ -185,7 +185,7 @@ final class CodexRPC {
     func verifyLimits(_ session: Session) throws {
         let limits = try readLimits()
         if let a = session.account, a != limits.account { throw RelayError("error.accountChanged") }
-        let applicable = limits.applicable(to: session)
+        let applicable = CodexUsage().applicableBuckets(in: limits, for: session)
         guard !applicable.isEmpty, applicable.allSatisfy(\.isAvailable) else { throw RelayError("error.notReset") }
     }
     func startTurn(_ session: Session, token: UUID) throws -> String {
@@ -225,26 +225,3 @@ final class CodexRPC {
         }
     }
 }
-
-struct UsageReader {
-    let paths: Paths
-    func fetch(_ service: Service) -> Quota {
-        do {
-            switch service {
-            case .codex:
-                guard let program = paths.codex else { throw RelayError("error.missingCodex") }
-                return try CodexRPC(program, home: paths.home).readLimits()
-            case .google:
-                guard let program = paths.agy else { throw RelayError("error.missingAgy") }
-                let child = try Child(program, ["usage", "--json"], at: paths.home)
-                let (status, bytes) = try child.collect(timeout: 40)
-                guard status == 0, let obj = try JSONSerialization.jsonObject(with: bytes) as? JSON else {
-                    throw RelayError("error.agNetwork")
-                }
-                return try Quotas.google(obj)
-            }
-        } catch let e as RelayError { return .unavailable(e.message) }
-        catch { return .unavailable("error.usage") }
-    }
-}
-

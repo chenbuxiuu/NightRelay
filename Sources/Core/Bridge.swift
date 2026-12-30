@@ -108,17 +108,24 @@ enum Connector {
 
 struct Check {
     let paths: Paths
+    var providers: ProviderRegistry = .builtIn
     func stillValid(_ job: Job) throws -> Session {
-        guard Date() < job.expires,
-              Store(paths: paths).permits(event: job.session.event, token: job.token) else {
-            throw RelayError("error.canceled")
+        func authorized() -> Bool {
+            let now = Date()
+            return now < job.expires && Store(paths: paths).permits(event: job.session.event, token: job.token, now: now)
         }
-        let s = try Scanner(paths: paths).single(job.session)
-        guard s.event == job.session.event, s.input == job.session.input,
+        guard authorized() else { throw RelayError("error.canceled") }
+        let s = try Scanner(paths: paths, providers: providers).single(job.session)
+        let now = Date()
+        guard let host = providers.resume(for: s.host),
+              s.event == job.session.event, s.input == job.session.input, s.account == job.session.account,
+              s.model == job.session.model, (s.retryAt ?? .distantPast) <= now,
+              host.usage != nil || host.readyWithoutUsage(s, now: now),
               s.phase == .quota || (job.allowManual && s.phase == .failed && s.manualEligible) else {
             throw RelayError("error.taskEnded")
         }
+        // Looking up a session can take long enough for the user to cancel.
+        guard authorized() else { throw RelayError("error.canceled") }
         return s
     }
 }
-

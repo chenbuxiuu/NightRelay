@@ -1,6 +1,7 @@
 import Foundation
 import SQLite3
 import Darwin
+import os
 
 private func sql(_ file: URL, _ statements: String) throws {
     var db: OpaquePointer?
@@ -91,6 +92,9 @@ private func simulate(_ args:[String]) {
             }
             emit(["id":id,"result":response])
         }
+    } else if args == ["usage", "--json"] {
+        let group: JSON = ["name": "Gemini Models", "buckets": [["window": "weekly", "remaining_fraction": 0.33]]]
+        emit(["status": "SUCCESS", "command": ["name": "usage", "data": ["groups": [group]]] as JSON])
     } else if args.first == "conversations" {
         print("\(suite.thread)  1.0 MB  2026-12-26 00:00  idle    example")
     } else if args.first == "--conversation" {
@@ -103,6 +107,7 @@ private func simulate(_ args:[String]) {
 
 extension Suite {
     mutating func integration() throws {
+        let now = self.now
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent("NightRelay-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at:temp,withIntermediateDirectories:true)
         defer { try? FileManager.default.removeItem(at:temp) }
@@ -154,9 +159,11 @@ extension Suite {
         pending.phase = .waiting
         l.reconcile(inv(pending), now:now)
         try expect(l.watches[s.id] != nil, "scanner cannot cancel its own pending handoff")
-        var loaded = false, opened: [String] = []
-        let route = DesktopCodex(paths:paths, owns:{ loaded && $0 == s.uuid }, openChat:{ opened.append($0) }, timeout:0)
-        let direct = Runner(paths:paths, desktop:route)
+        let state = OSAllocatedUnfairLock(initialState: (loaded: false, opened: [String]()))
+        let route = DesktopCodex(paths: paths, owns: { id in state.withLock { $0.loaded && id == s.uuid } },
+                                 openChat: { id in state.withLock { $0.opened.append(id) } }, timeout: 0)
+        let direct = Runner(paths: paths, providers: try ProviderRegistry(
+            usages: [CodexUsage()], resumes: [CodexResume(desktop: route)]))
         func attempt() -> Outcome? {
             var verdict: Outcome?
             direct.execute(desktopJob) { verdict = $0 } done: { _ in }
@@ -165,8 +172,8 @@ extension Suite {
         func url(_ file: String) -> URL { temp.appendingPathComponent(file) }
         func has(_ file: String) -> Bool { FileManager.default.fileExists(atPath:url(file).path) }
         func skipped(_ outcome: Outcome?) -> Bool { if case .notSent = outcome { return true }; return false }
-        try expect(skipped(attempt()) && opened == [s.uuid], "unavailable desktop opens only original, then waits")
-        loaded = true
+        try expect(skipped(attempt()) && state.withLock({ $0.opened }) == [s.uuid], "unavailable desktop opens only original, then waits")
+        state.withLock { $0.loaded = true }
         for block in ["changed", "user-pending"] {
             try Data().write(to:url(block))
             try expect(skipped(attempt()) && !has("queued.json"), "desktop rechecks " + block)
@@ -186,7 +193,8 @@ extension Suite {
         for file in ["hold","edited","queued.json"] { try FileManager.default.removeItem(at:url(file)) }
         let delivered = attempt()
         if case .desktopStarted = delivered { l.finish(desktopJob, .desktopStarted, now:now) }
-        try expect(l.receipts[s.event]?.state == "sent" && l.watches.isEmpty && opened.count == 1, "desktop consumes same conversation message")
+        try expect(l.receipts[s.event]?.state == "sent" && l.watches.isEmpty && state.withLock({ $0.opened.count }) == 1,
+                   "desktop consumes same conversation message")
         try expect(!has("resume-called") && !has("codex-sent"), "desktop route never requests writer lock or starts a CLI turn")
         try store.write(l)
         try expect(skipped(attempt()), "consumed desktop receipt cannot send a second time")
@@ -230,7 +238,7 @@ extension Suite {
         try sql(history,"INSERT INTO thread_turns VALUES('\(thread)','later','completed',null,\(num),\(num+1),'reply',2);")
         try expect(try scanner.single(s).phase == .complete, "new completed turn invalidates stale quota")
         for host in [Host.desktop,.cli] {
-            let base = paths.data(host)
+            let base = paths.data(host == .desktop ? .desktop : .cli)
             try FileManager.default.createDirectory(at:base.appendingPathComponent("conversations"),withIntermediateDirectories:true)
             let index = base.appendingPathComponent("conversation_summaries.db")
             let file = base.appendingPathComponent("conversations/\(thread).db")
@@ -247,7 +255,7 @@ extension Suite {
             INSERT INTO steps VALUES(5,17,3,null,'You have exhausted your quota',0);
             """)
             let gs = try scanner.sessions(host)[0]
-            try expect(gs.phase == .quota,"read \(host.label) quota event")
+            try expect(gs.phase == .quota,"read \(host.rawValue) quota event")
             try sql(file,"UPDATE steps SET step_type=15;")
             try expect(try scanner.single(gs).phase == .complete, "never parse assistant content as error")
             try sql(file,"UPDATE steps SET step_type=17;")
@@ -302,7 +310,7 @@ extension Suite {
 }
 
 @main enum Main {
-    static func main() {
+    static func main() async {
         if CommandLine.arguments.count > 1 {
             simulate(Array(CommandLine.arguments.dropFirst()))
             return
@@ -312,6 +320,7 @@ extension Suite {
             try suite.scheduling()
             try suite.parsing()
             try suite.localization()
+            try await suite.providers()
             try suite.integration()
             print("PASS \(suite.count) assertions · all fixtures offline")
         } catch {

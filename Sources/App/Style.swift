@@ -110,20 +110,22 @@ struct Tag: View {
     }
 }
 
-// Use the actual artwork supplied by each product. The ChatGPT application
-// itself has a different icon, so never use its general Finder icon for Codex.
-@MainActor enum ServiceArtwork {
-    private static let codexLight = image("icon-codex-light.png", app: "ChatGPT", bundleID: "com.openai.codex")
-    private static let codexDark = image("icon-codex-dark-color.png", app: "ChatGPT", bundleID: "com.openai.codex")
-    private static let antigravity = image("icon.icns", app: "Antigravity", bundleID: "com.google.antigravity")
+extension ProviderRegistry {
+    func displayName(for host: Host) -> String {
+        resume(for: host)?.name ?? host.rawValue
+    }
+}
 
-    private static func image(_ resource: String, app: String, bundleID: String) -> NSImage? {
+@MainActor enum ServiceArtwork {
+    private static var cache = [ProviderIcon: (light: NSImage?, dark: NSImage?)]()
+
+    private static func image(_ resource: String, icon: ProviderIcon) -> NSImage? {
         var locations: [URL] = []
         if let root = Bundle.main.resourceURL {
             locations.append(root.appendingPathComponent("Services/" + resource))
         }
-        let installed = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
-        let standard = URL(fileURLWithPath: "/Applications/" + app + ".app")
+        let installed = icon.bundleID.flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }
+        let standard = icon.app.map { URL(fileURLWithPath: "/Applications/" + $0 + ".app") }
         for root in [installed, standard].compactMap({ $0 }) {
             locations.append(root.appendingPathComponent("Contents/Resources/" + resource))
         }
@@ -134,26 +136,45 @@ struct Tag: View {
         }
         return nil
     }
-    static func icon(for service: Service, dark: Bool) -> NSImage? {
-        if service == .google { return antigravity }
-        return dark ? (codexDark ?? codexLight) : (codexLight ?? codexDark)
+    static func icon(for icon: ProviderIcon, dark: Bool) -> NSImage? {
+        if cache[icon] == nil {
+            let lightImage = icon.light.flatMap { image($0, icon: icon) }
+            let darkImage = icon.dark.flatMap { image($0, icon: icon) }
+            cache[icon] = (lightImage ?? darkImage, darkImage ?? lightImage)
+        }
+        return dark ? cache[icon]?.dark : cache[icon]?.light
     }
 }
 
 struct ServiceIcon: View {
-    var service: Service
-    var size: CGFloat = 27
+    let icon: ProviderIcon
+    let name: String
+    let size: CGFloat
     @Environment(\.colorScheme) private var scheme
+
+    init(provider: any UsageProvider, size: CGFloat) {
+        self.icon = provider.icon
+        self.name = provider.name
+        self.size = size
+    }
+    init(host: Host, providers: ProviderRegistry, size: CGFloat) {
+        let source = providers.resume(for: host)
+        let usage = source?.usage.flatMap { providers.usage(for: $0) }
+        self.icon = usage?.icon ?? ProviderIcon()
+        self.name = usage?.name ?? source?.name ?? host.rawValue
+        self.size = size
+    }
     var body: some View {
         Group {
-            if let image = ServiceArtwork.icon(for: service, dark: scheme == .dark) {
-                // Both macOS icon canvases include a transparent optical margin.
+            if let image = ServiceArtwork.icon(for: icon, dark: scheme == .dark) {
                 Image(nsImage: image).renderingMode(.original).resizable()
                     .interpolation(.high).scaledToFit()
                     .frame(width: size * 1.18, height: size * 1.18)
                     .shadow(color: .black.opacity(0.12), radius: 0.8, y: 0.6)
+            } else if let symbol = icon.symbol, let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
+                Image(nsImage: image).resizable().scaledToFit().frame(width: size, height: size)
             } else {
-                Text(service == .codex ? "C" : "A")
+                Text(String(name.prefix(1)).uppercased())
                     .font(.system(size: size * 0.52, weight: .semibold))
                     .frame(width: size, height: size)
                     .background(.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))

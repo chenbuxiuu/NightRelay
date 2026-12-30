@@ -9,26 +9,24 @@ struct RelayError: LocalizedError, CustomStringConvertible {
     var errorDescription: String? { description }
 }
 
-enum Host: String, Codable, CaseIterable, Identifiable {
-    case codex, desktop, cli
+// Preserve the single-string representation in watch.json even when a
+// provider is no longer installed. Host and service IDs are separate domains.
+struct Host: RawRepresentable, Hashable, Codable, Identifiable, ExpressibleByStringLiteral {
+    let rawValue: String
+    init(rawValue: String) { self.rawValue = rawValue }
+    init(stringLiteral value: String) { rawValue = value }
     var id: String { rawValue }
-    var label: String {
-        switch self {
-        case .codex: return "Codex"
-        case .desktop: return "Antigravity"
-        case .cli: return "Antigravity CLI"
-        }
-    }
-    var service: Service { self == .codex ? .codex : .google }
-    var dataFolder: String {
-        switch self {
-        case .codex: return ".codex"
-        case .desktop: return ".gemini/antigravity"
-        case .cli: return ".gemini/antigravity-cli"
-        }
-    }
+    static let codex: Self = "codex"
+    static let desktop: Self = "desktop"
+    static let cli: Self = "cli"
 }
-enum Service: String, Codable, CaseIterable { case codex, google }
+struct Service: RawRepresentable, Hashable, Codable, ExpressibleByStringLiteral {
+    let rawValue: String
+    init(rawValue: String) { self.rawValue = rawValue }
+    init(stringLiteral value: String) { rawValue = value }
+    static let codex: Self = "codex"
+    static let google: Self = "google"
+}
 enum Phase: String, Codable {
     case active, quota, complete, stopped, waiting, failed, unknown
     func label(_ ui: Localizer) -> String { ui("phase." + rawValue) }
@@ -62,9 +60,8 @@ struct Session: Identifiable, Equatable {
 struct Inventory {
     var sessions: [Session] = []
     var issues: [Host: Message] = [:]
-    var bridgeOnline = false
-    var agyInstalled = false
-    var codexInstalled = false
+    // A missing client can block delivery without hiding readable sessions.
+    var blockers: [Host: Message] = [:]
     var lastRead: Date?
     func find(_ key: String) -> Session? { sessions.first { $0.id == key } }
 }

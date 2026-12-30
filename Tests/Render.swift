@@ -1,6 +1,39 @@
 import AppKit
 import SwiftUI
 
+private struct PreviewUsage: UsageProvider {
+    let id: Service
+    let name: String
+    var icon = ProviderIcon()
+    var restricted = false
+    func fetchUsage(paths: Paths) async throws -> Quota {
+        let window = Window(fraction: 0.42, short: true, name: "usage.current")
+        let bucket = Bucket(id: "demo", title: name, windows: [window], hardStop: restricted)
+        return Quota(checked: Date(), buckets: [bucket])
+    }
+}
+
+private struct PreviewResume: ResumeProvider {
+    let id: Host
+    let name: String
+    var usage: Service?
+    let interrupted = Date().addingTimeInterval(-120)
+    func sessions(paths: Paths, only: String?) throws -> [Session] {
+        guard only == nil || only == "sample" else { return [] }
+        return [Session(host: id, uuid: "sample", title: "离线演示", folder: "", time: interrupted,
+                        phase: .quota, revision: "r1", input: "i1", retryAt: interrupted.addingTimeInterval(90))]
+    }
+    func readyWithoutUsage(_ session: Session, now: Date) -> Bool {
+        (session.retryAt ?? .distantFuture) <= now
+    }
+    func resume(_ job: Job, context: ResumeContext) throws -> Message? {
+        // Exercise the real handoff checks, then simulate the acknowledgement locally.
+        try context.beginSubmission()
+        context.report(.accepted)
+        return nil
+    }
+}
+
 @main enum RenderTest {
     @MainActor static func main() throws {
         let app = NSApplication.shared
@@ -9,8 +42,10 @@ import SwiftUI
         defer { try? FileManager.default.removeItem(at:dir) }
         let model = Controller(paths:Paths(home:dir,programs:[:]))
         model.example()
-        let icons = [(Service.codex, false), (Service.codex, true), (Service.google, false)].compactMap {
-            ServiceArtwork.icon(for: $0.0, dark: $0.1)?.tiffRepresentation
+        let icons = [(Service.codex, false), (Service.codex, true), (Service.google, false)].compactMap { service, dark in
+            model.providers.usage(for: service).flatMap {
+                ServiceArtwork.icon(for: $0.icon, dark: dark)?.tiffRepresentation
+            }
         }
         guard icons.count == 3 && Set(icons).count == 3 else {
             throw RelayError("Codex 明暗图标或 Antigravity 图标缺失")
@@ -43,7 +78,9 @@ import SwiftUI
                 model.exampleResetTimes(restricted: restricted)
                 let cards = VStack(spacing: 14) {
                     ForEach([Service.codex, .google], id: \.self) { service in
-                        UsageCard(model: model, service: service) {}
+                        if let provider = model.providers.usage(for: service) {
+                            UsageCard(model: model, provider: provider) {}
+                        }
                     }
                 }
                 .frame(width: 200).padding(15)
@@ -55,6 +92,60 @@ import SwiftUI
             model.now = previousTime
             model.example()
         }
+        func preview(_ providers: ProviderRegistry, file: String, restore: Bool = false) throws -> Controller {
+            let paths = Paths(home: dir.appendingPathComponent(file), programs: [:])
+            if restore {
+                var plan = Ledger()
+                plan.begin(Preferences(automatic: Set(providers.resumes.map(\.id)), stayAwake: false),
+                           now: Date().addingTimeInterval(-300))
+                plan.reconcile(Scanner(paths: paths, providers: providers).load(),
+                               now: Date().addingTimeInterval(-60), providers: providers)
+                try Store(paths: paths).write(plan)
+            }
+            let preview = Controller(paths: paths, providers: providers)
+            preview.refresh()
+            let deadline = Date().addingTimeInterval(5)
+            while preview.scanning || !preview.fetching.isEmpty || !preview.inflight.isEmpty {
+                guard Date() < deadline else { throw RelayError("Preview refresh timed out") }
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            guard preview.fatal == nil, preview.inventory.issues.isEmpty,
+                  Set(preview.quotas.keys) == Set(providers.usages.map(\.id)),
+                  preview.quotas.values.allSatisfy({ $0.error == nil }),
+                  Set(preview.inventory.sessions.map(\.host)) == Set(providers.resumes.map(\.id)) else {
+                throw RelayError("Preview did not refresh the registered providers")
+            }
+            try save(Dashboard(model: preview), file: file, size: NSSize(width: 790, height: 635))
+            return preview
+        }
+        let usageOnly = try ProviderRegistry(usages: [
+            PreviewUsage(id: "sample-a", name: "Sample", icon: ProviderIcon(symbol: "cloud")),
+            PreviewUsage(id: "sample-b", name: "Extra usage service with a long name", restricted: true)
+        ])
+        _ = try preview(usageOnly, file: "usage-only")
+        let resumeOnly = try ProviderRegistry(resumes: (1...4).map {
+            PreviewResume(id: Host(rawValue: "source-\($0)"), name: "Client \($0)")
+        })
+        let clients = try preview(resumeOnly, file: "resume-only")
+        guard let session = clients.inventory.sessions.first,
+              session.matches("client", providers: resumeOnly),
+              resumeOnly.displayName(for: "removed") == "removed" else {
+            throw RelayError("Provider labels unavailable")
+        }
+        try save(SettingsPanel(model: clients, opening: true, settings: clients.ledger.settings),
+                 file: "resume-only-settings", size: nil)
+        try save(WatchPanel(model: clients, session: session), file: "resume-only-watch", size: nil)
+        _ = try preview(ProviderRegistry(), file: "no-providers")
+        let mixed = try ProviderRegistry(usages: usageOnly.usages, resumes: [
+            PreviewResume(id: "bound", name: "Bound", usage: "sample-a"),
+            PreviewResume(id: "standalone", name: "Standalone")
+        ])
+        let restored = try preview(mixed, file: "mixed-providers", restore: true)
+        guard restored.ledger.watches.isEmpty, restored.ledger.receipts.count == 2,
+              restored.ledger.receipts.values.allSatisfy({ $0.state == "sent" }) else {
+            throw RelayError("Restored custom hosts did not receive both simulated acknowledgements")
+        }
+        print("PASS custom provider refresh, restore, dispatch and receipts")
         try save(Dashboard(model:model),file:"dashboard",size:NSSize(width:880,height:710))
         try save(Dashboard(model:model),file:"dark",size:NSSize(width:790,height:635),dark:true)
         try save(SettingsPanel(model:model,opening:true,settings:Preferences()),file:"settings",size:nil)

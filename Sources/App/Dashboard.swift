@@ -28,7 +28,7 @@ struct Dashboard: View {
     var body: some View {
         VStack(spacing: 15) {
             header
-            hero
+            if !model.providers.resumes.isEmpty || model.watching { hero }
             if let message = notice {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
@@ -41,24 +41,7 @@ struct Dashboard: View {
                 }
                 .padding(.horizontal, 12).padding(.vertical, 8).background(.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
             }
-            HStack(alignment: .top, spacing: 14) {
-                ScrollView {
-                    VStack(spacing: 14) {
-                        ForEach(Service.allCases, id: \.self) { service in
-                            UsageCard(model: model, service: service) { sheet = .bridge }
-                        }
-                    }.padding(4) // Keep card shadows inside the scroll view.
-                }
-                .scrollBounceBehavior(.basedOnSize)
-                .frame(width: 208).padding(-4)
-                Pane {
-                    VStack(spacing: 0) {
-                        tabs
-                        Divider().opacity(0.72)
-                        if tab == .log { logList } else { sessions }
-                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-            }
+            content
             footer
         }
         .padding(.horizontal, 22).padding(.top, 9).padding(.bottom, 14)
@@ -78,13 +61,48 @@ struct Dashboard: View {
         .environment(\.locale, ui.locale)
         .environment(\.layoutDirection, ui.rightToLeft ? .rightToLeft : .leftToRight)
     }
+    private var usageCards: some View {
+        ForEach(model.providers.usages, id: \.id) { provider in
+            UsageCard(model: model, provider: provider) { sheet = .bridge }
+        }
+    }
+    @ViewBuilder private var content: some View {
+        if model.providers.resumes.isEmpty && model.providers.usages.isEmpty {
+            Pane { logList }
+        } else if model.providers.resumes.isEmpty {
+            ScrollView {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 200), spacing: 14)], spacing: 14) {
+                    usageCards
+                }.padding(4)
+            }
+        } else {
+            HStack(alignment: .top, spacing: 14) {
+                if !model.providers.usages.isEmpty {
+                    ScrollView {
+                        VStack(spacing: 14) { usageCards }.padding(4)
+                    }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .frame(width: 208).padding(-4)
+                }
+                Pane {
+                    VStack(spacing: 0) {
+                        tabs
+                        Divider().opacity(0.72)
+                        if tab == .log { logList } else { sessions }
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+        }
+    }
     private var notice: String? {
         if let message = model.fatal ?? model.warning { return ui.render(message) }
         return model.deadlineWarning ?? issue
     }
     private var issue: String? {
         if model.watching && model.ledger.settings.stayAwake && !model.awake { return ui("status.wakeFailed") }
-        if let (host, message) = model.inventory.issues.first { return host.label + " · " + ui.render(message) }
+        if let (host, message) = model.inventory.issues.first {
+            return model.providers.displayName(for: host) + " · " + ui.render(message)
+        }
         return nil
     }
     private var header: some View {
@@ -97,14 +115,14 @@ struct Dashboard: View {
             if model.scanning || !model.fetching.isEmpty {
                 ProgressView().controlSize(.small)
                 Text(ui("status.scanning")).font(.caption).foregroundStyle(.secondary)
-            } else if let date = model.inventory.lastRead {
+            } else if !model.providers.resumes.isEmpty, let date = model.inventory.lastRead {
                 Text(ui("status.checked", ["time":ui.time(date, withSeconds: true)]))
                     .monospacedDigit().font(.caption).foregroundStyle(.secondary)
             }
             Button { model.refresh() } label: { Image(systemName: "arrow.clockwise").frame(width: 25, height: 24) }
                 .keyboardShortcut("r").help(ui("action.refresh")).disabled(model.scanning || !model.fetching.isEmpty)
             Button { sheet = .settings } label: { Image(systemName: "gearshape").frame(width: 25, height: 24) }
-                .keyboardShortcut(",").help(ui("action.settings"))
+                .keyboardShortcut(",").help(ui(model.providers.resumes.isEmpty ? "language.title" : "action.settings"))
         }.buttonStyle(.plain)
     }
     private var hero: some View {
@@ -119,8 +137,10 @@ struct Dashboard: View {
                     Button { sheet = model.watching ? .stop : .start } label: {
                         Label(model.watching ? ui("action.stop") : ui("action.start"), systemImage: model.watching ? "stop.fill" : "power")
                     }.buttonStyle(FilledButton(white: true)).disabled(model.fatal != nil)
-                    Button { sheet = .choose } label: { Label(ui("action.choose"), systemImage: "plus") }
-                        .buttonStyle(FilledButton(white: true, secondary: true)).disabled(model.fatal != nil)
+                    if !model.providers.resumes.isEmpty {
+                        Button { sheet = .choose } label: { Label(ui("action.choose"), systemImage: "plus") }
+                            .buttonStyle(FilledButton(white: true, secondary: true)).disabled(model.fatal != nil)
+                    }
                 }.padding(.top, 6)
             }.padding(.horizontal, 24)
         }.frame(height: 148).clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
@@ -130,7 +150,8 @@ struct Dashboard: View {
             return ui("hero.managed")
         }
         if model.watching, let end = model.ledger.end {
-            return ui(model.ledger.settings.automatic.isEmpty ? "hero.manual" : "hero.automatic",
+            let automatic = model.providers.resumes.contains { model.ledger.settings.automatic.contains($0.id) }
+            return ui(automatic ? "hero.automatic" : "hero.manual",
                       ["time":ui.time(end, relativeTo: model.now)])
         }
         if !model.inflight.isEmpty { return ui("hero.pending") }
@@ -180,7 +201,7 @@ struct Dashboard: View {
     }
     private var list: [Session] {
         let sessions = model.inventory.sessions.filter { s in
-            (tab == .all || relevant(s)) && (search.isEmpty || s.matches(search))
+            (tab == .all || relevant(s)) && (search.isEmpty || s.matches(search, providers: model.providers))
         }
         return sessions.sorted { a,b in
             let wa = model.ledger.watches[a.id] != nil, wb = model.ledger.watches[b.id] != nil
@@ -197,7 +218,7 @@ struct Dashboard: View {
                 LazyVStack(spacing: 0) {
                     ForEach(list) { s in
                         HStack(spacing: 11) {
-                            ServiceIcon(service: s.host.service, size: 29)
+                            ServiceIcon(host: s.host, providers: model.providers, size: 29)
                             VStack(alignment: .leading, spacing: 5) {
                                 Text(s.safeTitle(ui)).font(.system(size: 13, weight: .medium)).lineLimit(1)
                                 Text(detail(s)).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(2)
@@ -239,7 +260,7 @@ struct Dashboard: View {
         else if let w = model.ledger.watches[s.id] { info = ui.render(model.gate(w).text) }
         else if model.ledger.receipts[s.event]?.state == "uncertain" { info = ui("session.unknownReceipt") }
         else { info = s.location(ui) + "  ·  " + ui.time(s.time) }
-        return s.host.label + "  ·  " + info
+        return model.providers.displayName(for: s.host) + "  ·  " + info
     }
     @ViewBuilder private func action(_ s: Session) -> some View {
         if model.inflight[s.id] != nil { ProgressView().controlSize(.small) }
@@ -288,8 +309,8 @@ struct Dashboard: View {
 }
 
 extension Session {
-    func matches(_ query: String) -> Bool {
-        [uuid, title, folder, host.label].contains { $0.localizedCaseInsensitiveContains(query) }
+    func matches(_ query: String, providers: ProviderRegistry) -> Bool {
+        [uuid, title, folder, providers.displayName(for: host)].contains { $0.localizedCaseInsensitiveContains(query) }
     }
 }
 extension Phase {
