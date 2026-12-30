@@ -110,7 +110,7 @@ final class CodexRPC {
     private var counter = 0
     init(_ exe: URL, home: URL, experimental: Bool = false) throws {
         child = try Child(exe, ["app-server", "--stdio"], at: home)
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.3.0"
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.4.0"
         var params: JSON = ["clientInfo": ["name": "nightrelay", "version": version]]
         if experimental { params["capabilities"] = ["experimentalApi": true] }
         _ = try request("initialize", params)
